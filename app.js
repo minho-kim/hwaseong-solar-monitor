@@ -3,35 +3,10 @@
 const SUPABASE_URL = "https://ifdqlwxgqgsvnawmhlfc.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_lkVhLJDe8WmOPzsWOMkKdg_pjVwVS-h";
 const DASHBOARD_SLUG = "hwaseong-renewable-energy";
-const DEFAULT_REFRESH_MS = 1_800_000;
-// 10 minutes to collect, 3 to sync, 3 to refresh the page, and 2 for scheduling variation.
+const REFRESH_PERIOD = 30 * 60_000;
+const REFRESH_OFFSET = 3 * 60_000;
+const REQUEST_LIMIT = 10_000;
 const COLLECTION_NOTE = "발전 시간대(06:00~21:30) 30분마다 자동 수집하며 야간에는 수집을 중단합니다.";
-
-const configuredPlants = [
-  [1, "1호기", "RE빛제1호 태양광발전소", "", 189.38, "NREMS"],
-  [2, "2호기", "RE빛 제2호기-경기기술학교", "경기기술학교", 134.19, "NREMS"],
-  [3, "3호기", "RE빛제3호-경기도농업기술원", "경기도농업기술원", 99.54, "PVEYES"],
-  [4, "4호기", "RE빛제4호-산지유통센터 태양광발전소", "산지유통센터", 298.24, "PVEYES", true],
-].map(([display_order, short_name, full_name, location_label, capacity_kw, provider, detail_enabled = false]) => ({
-  display_order,
-  short_name,
-  full_name,
-  location_label,
-  capacity_kw,
-  provider,
-  detail_enabled,
-  current_kw: null,
-  today_kwh: null,
-  lifetime_kwh: null,
-  operational_state: "unknown",
-  communication_state: "unknown",
-  data_state: "pending",
-  fetched_at: null,
-  hourly_generation: [],
-  weekly_generation: [],
-  monthly_generation: [],
-  cumulative_generation: [],
-}));
 
 const elements = {
   plantGrid: document.querySelector("#plant-grid"),
@@ -66,21 +41,31 @@ const elements = {
 let currentData = null;
 let dashboardFetchFailed = false;
 let refreshTimer = null;
+let activeRequest = null;
 let detailCloseTimer = null;
 let selectedPlantOrder = null;
 let detailTrigger = null;
 let selectedPeriod = "day";
 let selectedDetailPlant = null;
 
+function measurement(value) {
+  if (typeof value === 'number') return value;
+  return typeof value === 'string' && value.trim() ? Number(value) : NaN;
+}
+
+function sumReadings(plants, field) {
+  return plants.reduce((sum, plant) => sum + measurement(plant[field]), 0);
+}
+
 function formatPower(value, { compact = false } = {}) {
-  const number = Number(value);
+  const number = measurement(value);
   if (!Number.isFinite(number)) return "--";
   if (number >= 1000 && compact) return `${(number / 1000).toFixed(number >= 10000 ? 1 : 2)} MW`;
   return `${number.toLocaleString("ko-KR", { maximumFractionDigits: number < 10 ? 2 : 1 })} kW`;
 }
 
 function formatEnergy(value) {
-  const number = Number(value);
+  const number = measurement(value);
   if (!Number.isFinite(number)) return "--";
   if (number >= 1_000_000) return `${(number / 1_000_000).toLocaleString("ko-KR", { maximumFractionDigits: 2 })} GWh`;
   if (number >= 1000) return `${(number / 1000).toLocaleString("ko-KR", { maximumFractionDigits: 2 })} MWh`;
@@ -88,7 +73,7 @@ function formatEnergy(value) {
 }
 
 function formatChartEnergy(value) {
-  const number = Number(value);
+  const number = measurement(value);
   if (!Number.isFinite(number)) return "--";
   return `${number.toLocaleString("ko-KR", { maximumFractionDigits: 2 })} kWh`;
 }
@@ -96,8 +81,8 @@ function formatChartEnergy(value) {
 function normalizeHourlyReadings(readings = []) {
   const byHour = new Map();
   for (const reading of Array.isArray(readings) ? readings : []) {
-    const hour = Number(reading?.hour);
-    const kwh = Number(reading?.kwh);
+    const hour = measurement(reading?.hour);
+    const kwh = measurement(reading?.kwh);
     const sampleCount = reading?.sample_count == null ? 1 : Number(reading.sample_count);
     if (
       Number.isInteger(hour) && hour >= 0 && hour <= 23 &&
@@ -107,7 +92,7 @@ function normalizeHourlyReadings(readings = []) {
       byHour.set(hour, { kwh, sampleCount });
     }
   }
-  return byHour;
+  return new Map([...byHour].sort(([a], [b]) => a - b));
 }
 
 function formatDateTime(value, timeOnly = false) {
@@ -157,7 +142,12 @@ function kstDateKey(value) {
 }
 
 function isTodaySnapshot(plant) {
-  return kstDateKey(plant.fetched_at) === kstDateKey(Date.now());
+  return plant.data_state !== "pending" && kstDateKey(plant.fetched_at) === kstDateKey(Date.now());
+}
+
+function todayHours(plant) {
+  const at = plant.hourly_fetched_at ?? plant.fetched_at;
+  return at && kstDateKey(at) === kstDateKey(Date.now()) ? plant.hourly_generation : [];
 }
 
 function sampleWindow(plant, now = Date.now(), sources = []) {
@@ -251,7 +241,7 @@ function renderHourlyChart(readings = []) {
 function normalizePeriodRows(rows, keyName) {
   return (Array.isArray(rows) ? rows : []).flatMap((row) => {
     const key = String(row?.[keyName] ?? "");
-    const kwh = Number(row?.kwh);
+    const kwh = measurement(row?.kwh);
     return key && Number.isFinite(kwh) && kwh >= 0 ? [{ key, kwh }] : [];
   }).sort((left, right) => left.key.localeCompare(right.key));
 }
@@ -343,14 +333,14 @@ function renderDetailChart(plant) {
     elements.hourlyChart.classList.remove("period-chart");
     elements.hourlyChart.setAttribute("aria-label", "오늘 시간별 발전량 막대그래프");
     elements.hourlyChart.style.removeProperty("--period-columns");
-    renderHourlyChart(plant.hourly_generation);
+    renderHourlyChart(todayHours(plant));
     return;
   }
   renderPeriodBars(plant, selectedPeriod);
 }
 
 function renderPlantHourlyChart(card, plant) {
-  const byHour = normalizeHourlyReadings(plant.hourly_generation);
+  const byHour = normalizeHourlyReadings(todayHours(plant));
   const collected = [...byHour.entries()];
   const maximum = Math.max(0, ...collected.map(([, value]) => value.kwh));
   const latestEntry = collected.at(-1);
@@ -447,22 +437,26 @@ function renderSources(sources = [], delayedPlants = []) {
 
 function renderDashboard(data) {
   dashboardFetchFailed = false;
-  currentData = data;
-  const plants = Array.isArray(data.plants) ? data.plants : configuredPlants;
-  const summary = data.summary ?? {};
+  // The public API fills missing numeric columns with 0 even before the
+  // first sample. Only a measured zero should appear as zero production.
+  const plants = data.plants.map(p => p.data_state === "pending"
+    ? { ...p, current_kw: null, today_kwh: null, lifetime_kwh: null } : p);
+  const summary = plants.some(p => p.data_state !== "pending") ? data.summary ?? {}
+    : { ...data.summary, current_kw: null, today_kwh: null, lifetime_kwh: null };
   const sources = Array.isArray(data.sources) ? data.sources : [];
+  currentData = { ...data, plants, sources, summary };
   const delayedPlants = plants.filter((plant) => isPlantDataDelayed(plant, sources));
   const currentPlants = plants.filter((plant) => plant.data_state === "live" && !isPlantDataDelayed(plant, sources));
   elements.totalCapacity.textContent = formatPower(summary.total_capacity_kw, { compact: true });
   elements.totalCurrent.textContent = delayedPlants.length
     ? currentPlants.length
-      ? formatPower(currentPlants.reduce((sum, plant) => sum + Number(plant.current_kw || 0), 0), { compact: true })
+      ? formatPower(sumReadings(currentPlants, 'current_kw'), { compact: true })
       : "--"
     : formatPower(summary.current_kw, { compact: true });
   const todayPlants = plants.filter((plant) => isTodaySnapshot(plant));
   elements.totalToday.textContent = todayPlants.length !== plants.length
     ? todayPlants.length
-      ? formatEnergy(todayPlants.reduce((sum, plant) => sum + Number(plant.today_kwh || 0), 0))
+      ? formatEnergy(sumReadings(todayPlants, 'today_kwh'))
       : "--"
     : formatEnergy(summary.today_kwh);
   elements.totalLifetime.textContent = formatEnergy(summary.lifetime_kwh);
@@ -498,8 +492,10 @@ function renderDashboard(data) {
   renderPlants(plants, sources);
 
   if (selectedPlantOrder !== null) {
-    const selected = plants.find((plant) => plant.display_order === selectedPlantOrder);
+    const selected = plants.find(plant => plant.display_order === selectedPlantOrder
+      && plant.provider === selectedDetailPlant?.provider && plant.full_name === selectedDetailPlant?.full_name);
     if (selected) populateDetail(selected);
+    else closeDetail();
   }
 }
 
@@ -512,19 +508,18 @@ function renderLoadError() {
   elements.qualityBadge.textContent = "데이터 연결 확인";
   elements.qualityMessage.textContent = "잠시 후 자동으로 다시 연결합니다.";
   if (!currentData) {
-    elements.totalCapacity.textContent = "721.4 kW";
+    elements.totalCapacity.textContent = "--";
     elements.totalCurrent.textContent = "--";
     elements.totalToday.textContent = "--";
     elements.totalLifetime.textContent = "--";
-    elements.plantCount.textContent = String(configuredPlants.length);
-    renderPlants(configuredPlants);
+    elements.plantCount.textContent = "--";
   } else {
     const delayedPlants = currentData.plants.filter((plant) => isPlantDataDelayed(plant, currentData.sources));
     const todayPlants = currentData.plants.filter((plant) => isTodaySnapshot(plant));
     elements.totalCurrent.textContent = "--";
     elements.currentCaption.textContent = "현재값 확인 불가";
     elements.totalToday.textContent = todayPlants.length
-      ? formatEnergy(todayPlants.reduce((sum, plant) => sum + Number(plant.today_kwh || 0), 0))
+      ? formatEnergy(sumReadings(todayPlants, 'today_kwh'))
       : "--";
     elements.todayCaption.textContent = "마지막 수집값";
     elements.lifetimeCaption.textContent = "마지막 수집값";
@@ -537,7 +532,31 @@ function renderLoadError() {
   }
 }
 
+function stopRefresh() {
+  window.clearTimeout(refreshTimer);
+  refreshTimer = null;
+  if (activeRequest) {
+    window.clearTimeout(activeRequest.timeout);
+    activeRequest.controller.abort();
+    activeRequest = null;
+  }
+}
+
 async function fetchDashboard() {
+  stopRefresh();
+  if (document.visibilityState === "hidden") return;
+  // KST is UTC+9, an exact multiple of the half-hour slot. Schedule before
+  // fetching so neither a slow response nor a failed request shifts :03/:33.
+  const elapsed = (Date.now() - REFRESH_OFFSET) % REFRESH_PERIOD;
+  refreshTimer = window.setTimeout(fetchDashboard, REFRESH_PERIOD - elapsed);
+  const request = { controller: new AbortController() };
+  activeRequest = request;
+  request.timeout = window.setTimeout(() => {
+    if (activeRequest !== request) return;
+    activeRequest = null;
+    request.controller.abort();
+    renderLoadError();
+  }, REQUEST_LIMIT);
   try {
     const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/get_public_power_monitor`, {
       method: "POST",
@@ -546,21 +565,20 @@ async function fetchDashboard() {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ p_slug: DASHBOARD_SLUG }),
+      signal: request.controller.signal,
       cache: "no-store",
     });
     if (!response.ok) throw new Error(`dashboard request ${response.status}`);
     const data = await response.json();
-    if (!data || !Array.isArray(data.plants)) throw new Error("dashboard payload invalid");
+    if (activeRequest !== request) return;
+    if (!Array.isArray(data?.plants) || !data.plants.every(p => p && typeof p === 'object')
+        || !Array.isArray(data.sources)) throw new Error("dashboard payload invalid");
     renderDashboard(data);
-
-    const interval = Math.max(15, Math.min(3600, Number(data.refresh_seconds) || DEFAULT_REFRESH_MS / 1000)) * 1000;
-    window.clearTimeout(refreshTimer);
-    refreshTimer = window.setTimeout(fetchDashboard, interval);
-  } catch (error) {
-    console.warn("발전 현황 연결을 다시 시도합니다.", error instanceof Error ? error.message : "unknown");
-    renderLoadError();
-    window.clearTimeout(refreshTimer);
-    refreshTimer = window.setTimeout(fetchDashboard, DEFAULT_REFRESH_MS);
+  } catch {
+    if (activeRequest === request) renderLoadError();
+  } finally {
+    window.clearTimeout(request.timeout);
+    if (activeRequest === request) activeRequest = null;
   }
 }
 
@@ -623,6 +641,7 @@ function closeDetail() {
   elements.overlay.classList.add("is-closing");
   document.body.style.overflow = "";
   selectedPlantOrder = null;
+  selectedDetailPlant = null;
   const trigger = detailTrigger;
   detailTrigger = null;
   detailCloseTimer = window.setTimeout(() => {
@@ -671,8 +690,12 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !elements.overlay.hidden) closeDetail();
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") fetchDashboard();
+  if (document.visibilityState === "hidden") stopRefresh();
+  else if (refreshTimer === null) fetchDashboard();
+});
+window.addEventListener("pagehide", stopRefresh);
+window.addEventListener("pageshow", event => {
+  if (event.persisted && refreshTimer === null) fetchDashboard();
 });
 
-renderPlants(configuredPlants);
 fetchDashboard();
