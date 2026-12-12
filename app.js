@@ -160,26 +160,29 @@ function isTodaySnapshot(plant) {
   return kstDateKey(plant.fetched_at) === kstDateKey(Date.now());
 }
 
-function sampleWindow(plant, now = Date.now()) {
+function sampleWindow(plant, now = Date.now(), sources = []) {
   const fetched = Date.parse(plant.fetched_at);
   if (!Number.isFinite(fetched)) return 'late';
   const minute = 60_000, day = 1440 * minute;
   const kst = now + 540 * minute;
   const end = Math.floor((kst - 360 * minute) / day) * day + (1290 - 540) * minute;
-  if (now >= end && fetched >= end && fetched <= now && fetched < end + 30 * minute) return 'night';
+  const provider = sources?.find(s => s.provider === plant.provider);
+  const attempt = Date.parse(provider?.last_attempt_at);
+  const relay = provider?.sync_state === 'success' && attempt >= fetched && attempt - fetched <= 15 * minute;
+  if (now >= end && fetched <= now && (fetched >= end || (relay && attempt >= end && attempt <= now))) return 'night';
   return now - fetched > 65 * minute ? 'late' : 'current';
 }
 
 function standby(plant) {
-  return plant.data_state === 'live' && plant.communication_state === 'normal'
-    && !['offline','error','fault','unknown'].includes(plant.operational_state)
-    && sampleWindow(plant) === 'night';
+  return plant.data_state === 'live' && ['normal','unknown'].includes(plant.communication_state)
+    && !['offline','error','fault'].includes(plant.operational_state)
+    && sampleWindow(plant, Date.now(), currentData?.sources) === 'night';
 }
 
 function isPlantDataDelayed(plant, sources = []) {
   if (plant.data_state !== "live") return false;
   const source = sources.find((item) => item.provider === plant.provider);
-  return dashboardFetchFailed || source?.sync_state !== "success" || sampleWindow(plant) === 'late';
+  return dashboardFetchFailed || source?.sync_state !== "success" || sampleWindow(plant, Date.now(), sources) === 'late';
 }
 
 function currentKstHour() {
@@ -478,7 +481,7 @@ function renderDashboard(data) {
   if (data.is_live && !hasSourceError && delayedPlants.length === 0) {
     elements.dataState.textContent = "최근 갱신 시각";
     elements.qualityBadge.className = "quality-badge live";
-    elements.qualityBadge.textContent = plants.length && plants.every(standby) ? "야간 대기" : "자동 연동";
+    elements.qualityBadge.textContent = plants.length && plants.every(p => sampleWindow(p, Date.now(), sources) === 'night') ? "야간 대기" : "자동 연동";
     elements.qualityMessage.textContent = COLLECTION_NOTE;
   } else if (hasSourceError || delayedPlants.length > 0) {
     elements.dataState.textContent = "부분 연동";
