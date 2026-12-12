@@ -3,9 +3,9 @@
 const SUPABASE_URL = "https://ifdqlwxgqgsvnawmhlfc.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_lkVhLJDe8WmOPzsWOMkKdg_pjVwVS-h";
 const DASHBOARD_SLUG = "hwaseong-renewable-energy";
-const DEFAULT_REFRESH_MS = 180_000;
+const DEFAULT_REFRESH_MS = 1_800_000;
 // 10 minutes to collect, 3 to sync, 3 to refresh the page, and 2 for scheduling variation.
-const NREMS_STALE_AFTER_MS = 18 * 60_000;
+const COLLECTION_NOTE = "발전 시간대(06:00~21:30) 30분마다 자동 수집하며 야간에는 수집을 중단합니다.";
 
 const configuredPlants = [
   [1, "1호기", "RE빛제1호 태양광발전소", "", 189.38, "NREMS"],
@@ -160,13 +160,26 @@ function isTodaySnapshot(plant) {
   return kstDateKey(plant.fetched_at) === kstDateKey(Date.now());
 }
 
+function sampleWindow(plant, now = Date.now()) {
+  const fetched = Date.parse(plant.fetched_at);
+  if (!Number.isFinite(fetched)) return 'late';
+  const minute = 60_000, day = 1440 * minute;
+  const kst = now + 540 * minute;
+  const end = Math.floor((kst - 360 * minute) / day) * day + (1290 - 540) * minute;
+  if (now >= end && fetched >= end && fetched <= now && fetched < end + 30 * minute) return 'night';
+  return now - fetched > 65 * minute ? 'late' : 'current';
+}
+
+function standby(plant) {
+  return plant.data_state === 'live' && plant.communication_state === 'normal'
+    && !['offline','error','fault','unknown'].includes(plant.operational_state)
+    && sampleWindow(plant) === 'night';
+}
+
 function isPlantDataDelayed(plant, sources = []) {
   if (plant.data_state !== "live") return false;
   const source = sources.find((item) => item.provider === plant.provider);
-  const fetchedAt = Date.parse(plant.fetched_at);
-  const staleAfterMs = plant.provider === "NREMS" ? NREMS_STALE_AFTER_MS : 600_000;
-  return dashboardFetchFailed || source?.sync_state !== "success" ||
-    !Number.isFinite(fetchedAt) || Date.now() - fetchedAt > staleAfterMs;
+  return dashboardFetchFailed || source?.sync_state !== "success" || sampleWindow(plant) === 'late';
 }
 
 function currentKstHour() {
@@ -383,7 +396,7 @@ function renderPlants(plants, sources = []) {
     const card = elements.template.content.firstElementChild.cloneNode(true);
     card.dataset.plantOrder = String(plant.display_order);
     const delayed = isPlantDataDelayed(plant, sources);
-    const [statusText, statusClass] = delayed ? ["수집 지연", "delayed"] : stateLabel(plant);
+    const [statusText, statusClass] = delayed ? ["수집 지연", "delayed"] : standby(plant) ? ["야간 대기", "night"] : stateLabel(plant);
     card.querySelector(".plant-number").textContent = plant.short_name;
     card.querySelector(".plant-name").textContent = plant.full_name;
     card.querySelector(".plant-location").textContent = plant.location_label || "화성시";
@@ -444,14 +457,14 @@ function renderDashboard(data) {
       : "--"
     : formatPower(summary.current_kw, { compact: true });
   const todayPlants = plants.filter((plant) => isTodaySnapshot(plant));
-  elements.totalToday.textContent = delayedPlants.length && todayPlants.length !== plants.length
+  elements.totalToday.textContent = todayPlants.length !== plants.length
     ? todayPlants.length
       ? formatEnergy(todayPlants.reduce((sum, plant) => sum + Number(plant.today_kwh || 0), 0))
       : "--"
     : formatEnergy(summary.today_kwh);
   elements.totalLifetime.textContent = formatEnergy(summary.lifetime_kwh);
   elements.currentCaption.textContent = delayedPlants.length ? "수집 중인 발전소 합계" : "최근 수집 합계";
-  elements.todayCaption.textContent = delayedPlants.length
+  elements.todayCaption.textContent = delayedPlants.length || todayPlants.length !== plants.length
     ? todayPlants.length === plants.length
       ? "일부 발전소 마지막 수집값 포함"
       : "오늘값이 없는 발전소는 제외"
@@ -462,16 +475,16 @@ function renderDashboard(data) {
   elements.connectionDot.className = "connection-dot online";
 
   const hasSourceError = sources.some((source) => source.sync_state === "error");
-  if (data.is_live && delayedPlants.length === 0) {
+  if (data.is_live && !hasSourceError && delayedPlants.length === 0) {
     elements.dataState.textContent = "최근 갱신 시각";
     elements.qualityBadge.className = "quality-badge live";
-    elements.qualityBadge.textContent = "자동 연동";
-    elements.qualityMessage.textContent = "화면은 3분마다 갱신합니다. NREMS는 10분, PVEYES는 3분마다 수집합니다.";
+    elements.qualityBadge.textContent = plants.length && plants.every(standby) ? "야간 대기" : "자동 연동";
+    elements.qualityMessage.textContent = COLLECTION_NOTE;
   } else if (hasSourceError || delayedPlants.length > 0) {
     elements.dataState.textContent = "부분 연동";
     elements.qualityBadge.className = "quality-badge error";
     elements.qualityBadge.textContent = "연동 확인";
-    elements.qualityMessage.textContent = "수집 지연 발전소의 마지막 확인 시각을 상세 화면에서 확인할 수 있습니다.";
+    elements.qualityMessage.textContent = COLLECTION_NOTE + " 수집 지연 발전소의 마지막 확인 시각은 상세 화면에서 확인하세요.";
   } else {
     elements.dataState.textContent = "초기 확인값";
     elements.qualityBadge.className = "quality-badge seed";
@@ -537,7 +550,7 @@ async function fetchDashboard() {
     if (!data || !Array.isArray(data.plants)) throw new Error("dashboard payload invalid");
     renderDashboard(data);
 
-    const interval = Math.max(15, Math.min(3600, Number(data.refresh_seconds) || 60)) * 1000;
+    const interval = Math.max(15, Math.min(3600, Number(data.refresh_seconds) || DEFAULT_REFRESH_MS / 1000)) * 1000;
     window.clearTimeout(refreshTimer);
     refreshTimer = window.setTimeout(fetchDashboard, interval);
   } catch (error) {
@@ -550,7 +563,7 @@ async function fetchDashboard() {
 
 function populateDetail(plant) {
   selectedDetailPlant = plant;
-  const [statusText] = stateLabel(plant);
+  const [statusText] = standby(plant) ? ["야간 대기"] : stateLabel(plant);
   const delayed = isPlantDataDelayed(plant, currentData?.sources);
   document.querySelector("#detail-number").textContent = plant.short_name;
   document.querySelector("#detail-title").textContent = plant.full_name;
