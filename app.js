@@ -109,25 +109,24 @@ function formatDateTime(value, timeOnly = false) {
   }).format(date);
 }
 
-function stateLabel(plant) {
-  const labels = {
-    generating: ["발전 중", "generating"],
-    night: ["발전 종료", "night"],
-    stopped: ["발전 확인", "stopped"],
-    offline: ["통신 이상", "offline"],
-    unknown: [plant.data_state === "pending" ? "연결 대기" : "상태 확인", "unknown"],
-  };
-  return labels[plant.operational_state] ?? labels.unknown;
+function plantPeriod(now = Date.now()) {
+  const clock = (now + 9 * 3600000) % 86400000;
+  const start = 6 * 3600000, end = 21.5 * 3600000;
+  const night = clock < start || clock >= end;
+  const next = clock < start ? start : clock < end ? end : start + 86400000;
+  return {night, label:night ? '🌙 야간 휴식 중' : '운영 중', wait:next - clock};
 }
 
-function communicationLabel(state) {
-  const labels = {
-    normal: "정상",
-    delayed: "수집 지연",
-    offline: "통신 이상",
-    unknown: "확인 중",
-  };
-  return labels[state] ?? labels.unknown;
+// Local label change only: never fetch data when crossing the night boundary.
+function syncPeriod() {
+  if (document.hidden) return;
+  const period = plantPeriod();
+  for (const badge of elements.plantGrid.querySelectorAll(".plant-status")) {
+    badge.textContent = period.label;
+    badge.className = "plant-status " + (period.night ? "night" : "generating");
+  }
+  if (selectedPlantOrder !== null) document.querySelector("#detail-status").textContent = period.label;
+  if (elements.qualityBadge.classList.contains("live")) elements.qualityBadge.textContent = period.label;
 }
 
 function kstDateKey(value) {
@@ -161,12 +160,6 @@ function sampleWindow(plant, now = Date.now(), sources = []) {
   const relay = provider?.sync_state === 'success' && attempt >= fetched && attempt - fetched <= 15 * minute;
   if (now >= end && fetched <= now && (fetched >= end || (relay && attempt >= end && attempt <= now))) return 'night';
   return now - fetched > 65 * minute ? 'late' : 'current';
-}
-
-function standby(plant) {
-  return plant.data_state === 'live' && ['normal','unknown'].includes(plant.communication_state)
-    && !['offline','error','fault'].includes(plant.operational_state)
-    && sampleWindow(plant, Date.now(), currentData?.sources) === 'night';
 }
 
 function isPlantDataDelayed(plant, sources = []) {
@@ -389,7 +382,6 @@ function renderPlants(plants, sources = []) {
     const card = elements.template.content.firstElementChild.cloneNode(true);
     card.dataset.plantOrder = String(plant.display_order);
     const delayed = isPlantDataDelayed(plant, sources);
-    const [statusText, statusClass] = delayed ? ["수집 지연", "delayed"] : standby(plant) ? ["야간 대기", "night"] : stateLabel(plant);
     card.querySelector(".plant-number").textContent = plant.short_name;
     card.querySelector(".plant-name").textContent = plant.full_name;
     card.querySelector(".plant-location").textContent = plant.location_label || "화성시";
@@ -398,9 +390,6 @@ function renderPlants(plants, sources = []) {
       ? formatChartEnergy(plant.today_kwh)
       : "--";
     card.querySelector(".plant-capacity").textContent = `설비 ${formatPower(plant.capacity_kw)}`;
-    const status = card.querySelector(".plant-status");
-    status.textContent = statusText;
-    status.classList.add(statusClass);
 
     card.classList.add("interactive");
     card.setAttribute("role", "button");
@@ -418,6 +407,7 @@ function renderPlants(plants, sources = []) {
     fragment.append(card);
   }
   elements.plantGrid.replaceChildren(fragment);
+  syncPeriod();
 }
 
 function renderSources(sources = [], delayedPlants = []) {
@@ -475,12 +465,12 @@ function renderDashboard(data) {
   if (data.is_live && !hasSourceError && delayedPlants.length === 0) {
     elements.dataState.textContent = "최근 갱신 시각";
     elements.qualityBadge.className = "quality-badge live";
-    elements.qualityBadge.textContent = plants.length && plants.every(p => sampleWindow(p, Date.now(), sources) === 'night') ? "야간 대기" : "자동 연동";
+    elements.qualityBadge.textContent = plantPeriod().label;
     elements.qualityMessage.textContent = COLLECTION_NOTE;
   } else if (hasSourceError || delayedPlants.length > 0) {
     elements.dataState.textContent = "부분 연동";
-    elements.qualityBadge.className = "quality-badge error";
-    elements.qualityBadge.textContent = "연동 확인";
+    elements.qualityBadge.className = "quality-badge live";
+    elements.qualityBadge.textContent = plantPeriod().label;
     elements.qualityMessage.textContent = COLLECTION_NOTE + " 수집 지연 발전소의 마지막 확인 시각은 상세 화면에서 확인하세요.";
   } else {
     elements.dataState.textContent = "초기 확인값";
@@ -542,13 +532,27 @@ function stopRefresh() {
   }
 }
 
+function scheduleRefresh(next) {
+  const remaining = next - Date.now();
+  const boundary = plantPeriod().wait;
+  if (boundary >= remaining) {
+    refreshTimer = window.setTimeout(fetchDashboard, Math.max(0, remaining));
+    return;
+  }
+  refreshTimer = window.setTimeout(() => {
+    syncPeriod();
+    scheduleRefresh(next);
+  }, boundary + 1);
+}
+
 async function fetchDashboard() {
   stopRefresh();
   if (document.visibilityState === "hidden") return;
   // KST is UTC+9, an exact multiple of the half-hour slot. Schedule before
   // fetching so neither a slow response nor a failed request shifts :03/:33.
-  const elapsed = (Date.now() - REFRESH_OFFSET) % REFRESH_PERIOD;
-  refreshTimer = window.setTimeout(fetchDashboard, REFRESH_PERIOD - elapsed);
+  const now = Date.now();
+  const elapsed = (now - REFRESH_OFFSET) % REFRESH_PERIOD;
+  scheduleRefresh(now + REFRESH_PERIOD - elapsed);
   const request = { controller: new AbortController() };
   activeRequest = request;
   request.timeout = window.setTimeout(() => {
@@ -584,15 +588,13 @@ async function fetchDashboard() {
 
 function populateDetail(plant) {
   selectedDetailPlant = plant;
-  const [statusText] = standby(plant) ? ["야간 대기"] : stateLabel(plant);
   const delayed = isPlantDataDelayed(plant, currentData?.sources);
   document.querySelector("#detail-number").textContent = plant.short_name;
   document.querySelector("#detail-title").textContent = plant.full_name;
   document.querySelector("#detail-location").textContent = plant.location_label || "화성시";
   document.querySelector("#detail-capacity").textContent = formatPower(plant.capacity_kw);
   document.querySelector("#detail-provider").textContent = plant.provider;
-  document.querySelector("#detail-status").textContent = delayed ? "현재 확인 불가" : statusText;
-  document.querySelector("#detail-communication").textContent = delayed ? "현재 확인 불가" : communicationLabel(plant.communication_state);
+  document.querySelector("#detail-status").textContent = plantPeriod().label;
   document.querySelector("#detail-current").textContent = delayed ? "--" : formatPower(plant.current_kw);
   document.querySelector("#detail-today").textContent = isTodaySnapshot(plant) ? formatEnergy(plant.today_kwh) : "--";
   document.querySelector("#detail-lifetime").textContent = formatEnergy(plant.lifetime_kwh);
@@ -691,11 +693,11 @@ document.addEventListener("keydown", (event) => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") stopRefresh();
-  else if (refreshTimer === null) fetchDashboard();
+  else if (refreshTimer === null) { syncPeriod(); fetchDashboard(); }
 });
 window.addEventListener("pagehide", stopRefresh);
 window.addEventListener("pageshow", event => {
-  if (event.persisted && refreshTimer === null) fetchDashboard();
+  if (event.persisted && refreshTimer === null) { syncPeriod(); fetchDashboard(); }
 });
 
 fetchDashboard();
