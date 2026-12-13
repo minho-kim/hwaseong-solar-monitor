@@ -41,6 +41,9 @@ const elements = {
 let currentData = null;
 let dashboardFetchFailed = false;
 let refreshTimer = null;
+let successfulSlot = null;
+let renderedDay = null;
+let renderedNight = null;
 let activeRequest = null;
 let detailCloseTimer = null;
 let selectedPlantOrder = null;
@@ -163,7 +166,7 @@ function sampleWindow(plant, now = Date.now(), sources = []) {
 }
 
 function isPlantDataDelayed(plant, sources = []) {
-  if (plant.data_state !== "live") return false;
+  if (plant.data_state !== "live") return plant.data_state === "stale";
   const source = sources.find((item) => item.provider === plant.provider);
   return dashboardFetchFailed || source?.sync_state !== "success" || sampleWindow(plant, Date.now(), sources) === 'late';
 }
@@ -381,7 +384,7 @@ function renderPlants(plants, sources = []) {
   for (const plant of plants) {
     const card = elements.template.content.firstElementChild.cloneNode(true);
     card.dataset.plantOrder = String(plant.display_order);
-    const delayed = isPlantDataDelayed(plant, sources);
+    const delayed = dashboardFetchFailed || isPlantDataDelayed(plant, sources);
     card.querySelector(".plant-number").textContent = plant.short_name;
     card.querySelector(".plant-name").textContent = plant.full_name;
     card.querySelector(".plant-location").textContent = plant.location_label || "화성시";
@@ -427,6 +430,8 @@ function renderSources(sources = [], delayedPlants = []) {
 
 function renderDashboard(data) {
   dashboardFetchFailed = false;
+  renderedDay = kstDateKey(Date.now());
+  renderedNight = plantPeriod().night;
   // The public API fills missing numeric columns with 0 even before the
   // first sample. Only a measured zero should appear as zero production.
   const plants = data.plants.map(p => p.data_state === "pending"
@@ -491,6 +496,8 @@ function renderDashboard(data) {
 
 function renderLoadError() {
   dashboardFetchFailed = true;
+  renderedDay = kstDateKey(Date.now());
+  renderedNight = plantPeriod().night;
   elements.dataState.textContent = "연결 확인";
   elements.updatedAt.textContent = "--:--";
   elements.connectionDot.className = "connection-dot error";
@@ -532,17 +539,32 @@ function stopRefresh() {
   }
 }
 
+// Update the current-day total, detail and chart from the last sample.
+function syncSnapshotClock() {
+  if (!currentData) return;
+  if (renderedDay === kstDateKey(Date.now()) && renderedNight === plantPeriod().night) {
+    syncPeriod();
+    return;
+  }
+  const focusedOrder = document.activeElement?.closest('.plant-card')?.dataset.plantOrder;
+  if (dashboardFetchFailed) renderLoadError();
+  else renderDashboard(currentData);
+  if (focusedOrder) Array.from(elements.plantGrid.children).find(card =>
+    card.dataset.plantOrder === focusedOrder)?.focus({ preventScroll: true });
+}
+
 function scheduleRefresh(next) {
   const remaining = next - Date.now();
-  const boundary = plantPeriod().wait;
+  const midnight = 86400000 - (Date.now() + 9 * 3600000) % 86400000;
+  const boundary = Math.min(midnight, plantPeriod().wait);
   if (boundary >= remaining) {
     refreshTimer = window.setTimeout(fetchDashboard, Math.max(0, remaining));
     return;
   }
   refreshTimer = window.setTimeout(() => {
-    syncPeriod();
+    syncSnapshotClock();
     scheduleRefresh(next);
-  }, boundary + 1);
+  }, boundary);
 }
 
 async function fetchDashboard() {
@@ -553,6 +575,9 @@ async function fetchDashboard() {
   const now = Date.now();
   const elapsed = (now - REFRESH_OFFSET) % REFRESH_PERIOD;
   scheduleRefresh(now + REFRESH_PERIOD - elapsed);
+  const slot = now - elapsed;
+  syncSnapshotClock();
+  if (currentData && !dashboardFetchFailed && successfulSlot === slot) return;
   const request = { controller: new AbortController() };
   activeRequest = request;
   request.timeout = window.setTimeout(() => {
@@ -578,6 +603,7 @@ async function fetchDashboard() {
     if (!Array.isArray(data?.plants) || !data.plants.every(p => p && typeof p === 'object')
         || !Array.isArray(data.sources)) throw new Error("dashboard payload invalid");
     renderDashboard(data);
+    successfulSlot = slot;
   } catch {
     if (activeRequest === request) renderLoadError();
   } finally {
@@ -588,7 +614,7 @@ async function fetchDashboard() {
 
 function populateDetail(plant) {
   selectedDetailPlant = plant;
-  const delayed = isPlantDataDelayed(plant, currentData?.sources);
+  const delayed = dashboardFetchFailed || isPlantDataDelayed(plant, currentData?.sources);
   document.querySelector("#detail-number").textContent = plant.short_name;
   document.querySelector("#detail-title").textContent = plant.full_name;
   document.querySelector("#detail-location").textContent = plant.location_label || "화성시";
@@ -693,11 +719,11 @@ document.addEventListener("keydown", (event) => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") stopRefresh();
-  else if (refreshTimer === null) { syncPeriod(); fetchDashboard(); }
+  else if (refreshTimer === null) fetchDashboard();
 });
 window.addEventListener("pagehide", stopRefresh);
 window.addEventListener("pageshow", event => {
-  if (event.persisted && refreshTimer === null) { syncPeriod(); fetchDashboard(); }
+  if (event.persisted && refreshTimer === null) fetchDashboard();
 });
 
 fetchDashboard();
